@@ -1,5 +1,5 @@
 """
-俄羅斯方塊 bot：從畫面、試算到按鍵的教學範例。
+俄羅斯方塊 bot：讀取畫面、兩步搜尋、試算後執行按鍵。
 使用方式 python tetris_bot_simple.py --check 先檢查座標與辨識 NEXT
 使用方式 python tetris_bot_simple.py --play 讓 bot 自動玩遊戲
 """
@@ -12,22 +12,31 @@ import pyautogui
 
 # 先用 capture_coordinates.py 量好，再填入自己的螢幕座標。
 # 左上、右上都是盤面「內側」邊界；格子高度依照盤面寬度推算。
-BOARD_TOP_LEFT = (275, 169)# 例如 (246, 233)
-BOARD_TOP_RIGHT = (464, 169)# 例如 (556, 233)
+BOARD_TOP_LEFT = (265,166)# 例如 (246, 233)
+BOARD_TOP_RIGHT = (463, 166)# 例如 (556, 233)
 # 框住 NEXT 最上面的一塊，不要包含第二塊。
-NEXT_TOP_LEFT = (477, 199)
-NEXT_BOTTOM_RIGHT = (518, 231)
+NEXT_TOP_LEFT = (475, 201)
+NEXT_BOTTOM_RIGHT = (519, 240)
 
 ROWS, COLS = 20, 10
 START_DELAY = 5            # 切回遊戲的時間
-SETTLE_DELAY = 0.5         # 等落地和消行動畫；請依畫面調整
-RETRY_DELAY = 0.2          # 盤面不一致時，隔多久再拍一次
-RETRY_COUNT = 2            # 最多重新拍幾次（不含第一次）
-KEY_DELAY = 0.05
+SETTLE_DELAY = 0.8         # 等落地和消行動畫；若遊戲較慢可再增加
+RETRY_DELAY = 0.3          # 盤面不一致時，隔多久再拍一次
+RETRY_COUNT = 3            # 最多重新拍幾次（不含第一次）
+KEY_DELAY = 0.15           # 放慢按鍵，降低遊戲漏接連續方向鍵的機率
 EMPTY_MAX_SUM = 140        # 黑色是 (0, 0, 0)；容許截圖有少量雜訊
 COLOR_DISTANCE = 40
 MIN_COLOR_PIXELS = 10
 TOP_ROWS_TO_IGNORE = 4     # 畫面上正在下落的新方塊，不算已落地方塊
+
+# 搜尋與盤面評估。每步最多約 34 種放法，兩步搜尋約 1,156 種組合。
+LOOKAHEAD_DISCOUNT = 0.85
+GAME_OVER_PENALTY = -10000
+HEIGHT_WEIGHT = 1.5
+HOLE_WEIGHT = 20
+BUMPINESS_WEIGHT = 2.0
+WELL_WEIGHT = 0.75
+MAX_HEIGHT_WEIGHT = 0.8
 
 # 每種方塊的初始方向。1 代表有方塊，0 代表空白。
 SHAPES = {
@@ -164,18 +173,74 @@ def count_holes(board):
     return holes
 
 
-def choose_move(board, piece):
-    """試所有方向與欄位，回傳最高分的 (分數, 轉幾次, 欄, 列, 新盤面)。"""
-    best = None
+def legal_moves(board, piece):
+    """列出一種方塊所有合法放法及其模擬結果。"""
+    moves = []
     for turns, shape in enumerate(rotations(SHAPES[piece])):
         for col in range(COLS - len(shape[0]) + 1):
             row = drop_row(board, shape, col)
             if row is None:
                 continue
             after, cleared = place_and_clear(board, shape, row, col)
-            score = row + 100 * cleared - 50 * count_holes(after)
-            if best is None or score > best[0]:
-                best = (score, turns, col, row, after)
+            # 投影片中的基本評分：落點列號 + 消行獎勵 - 洞的懲罰。
+            reward = row + 100 * cleared - 50 * count_holes(after)
+            moves.append((reward, turns, col, row, after))
+    return moves
+
+
+def board_quality(board):
+    """評估盤面長期品質；分數越高代表越低、平、少洞且較安全。"""
+    heights = []
+    for col in range(COLS):
+        first = next((row for row in range(ROWS) if board[row][col]), ROWS)
+        heights.append(ROWS - first)
+
+    aggregate_height = sum(heights)
+    bumpiness = sum(abs(heights[col] - heights[col + 1])
+                    for col in range(COLS - 1))
+    # 邊界欄不算井，避免把靠牆低列誤判成大型井。
+    wells = sum(max(0, min(heights[col - 1], heights[col + 1]) - heights[col])
+                for col in range(1, COLS - 1))
+    holes = count_holes(board)
+    max_height = max(heights, default=0)
+
+    return (
+        -HEIGHT_WEIGHT * aggregate_height
+        -HOLE_WEIGHT * holes
+        -BUMPINESS_WEIGHT * bumpiness
+        -WELL_WEIGHT * wells
+        -MAX_HEIGHT_WEIGHT * max_height * max_height
+    )
+
+
+def choose_move(board, piece, next_piece=None):
+    """試所有放法；已知 NEXT 時用兩步搜尋，回傳最佳第一步。"""
+    candidates = legal_moves(board, piece)
+    if not candidates:
+        return None
+
+    best = None
+    best_value = float("-inf")
+    for reward, turns, col, row, after in candidates:
+        if next_piece is None:
+            # 只知道目前方塊時，仍用盤面特徵避免單純貪心堆高。
+            value = reward + board_quality(after)
+        else:
+            future_moves = legal_moves(after, next_piece)
+            if future_moves:
+                # 第二步也以課程評分計分，再用落子後的盤面品質破同分。
+                future_value = max(
+                    next_reward + board_quality(next_after)
+                    for next_reward, _, _, _, next_after in future_moves
+                )
+            else:
+                # 不選會讓已知的下一塊無處可放的第一步。
+                future_value = GAME_OVER_PENALTY + board_quality(after)
+            value = reward + LOOKAHEAD_DISCOUNT * future_value
+
+        if value > best_value:
+            best_value = value
+            best = (value, turns, col, row, after)
     return best
 
 
@@ -252,12 +317,16 @@ def play():
         if next_piece is None:
             print("無法辨識下一塊，停止。")
             return
-        move = choose_move(board, current)
+        move = choose_move(board, current, next_piece)
         if move is None:
             print("沒有可放的位置，停止。")
             return
         score, turns, col, row, expected = move
-        print(f"{current}：轉 {turns} 次，放第 {col} 欄、第 {row} 列，評分 {score}", flush=True)
+        print(
+            f"{current}：轉 {turns} 次，放第 {col} 欄、第 {row} 列，"
+            f"兩步評估 {score:.1f}（下一塊 {next_piece}）",
+            flush=True,
+        )
         send_move(current, turns, col)
         time.sleep(SETTLE_DELAY)
         if any(any(line) for line in expected[:TOP_ROWS_TO_IGNORE]):
@@ -281,8 +350,8 @@ def demo():
     board[-1] = [1, 1, 1, 0, 0, 0, 1, 1, 1, 1]
     print("試算前：")
     show_board(board)
-    score, turns, col, row, after = choose_move(board, "T")
-    print(f"T：轉 {turns} 次，放第 {col} 欄、第 {row} 列，評分 {score}")
+    score, turns, col, row, after = choose_move(board, "T", "I")
+    print(f"T：轉 {turns} 次，放第 {col} 欄、第 {row} 列，兩步評估 {score:.1f}")
     print("試算後：")
     show_board(after)
 
